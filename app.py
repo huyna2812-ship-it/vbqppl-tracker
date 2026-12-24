@@ -3,6 +3,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 import uuid
 import json
+from datetime import date
 
 st.set_page_config(
     page_title="Tra cứu văn bản pháp luật",
@@ -22,7 +23,37 @@ st.caption("Tra cứu, quản lý danh mục và xuất văn bản kiểm tra")
 
 st.divider()
 
-# Thông tin người sử dụng
+# Danh mục 26 loại văn bản theo danh sách đã chốt
+DOCUMENT_TYPES = [
+    "Hiến pháp",
+    "Bộ luật",
+    "Luật",
+    "Pháp lệnh",
+    "Nghị định",
+    "Thông tư",
+    "Thông tư liên tịch",
+    "Quyết định",
+    "Lệnh",
+    "Nghị quyết",
+    "Nghị quyết liên tịch",
+    "Văn bản hợp nhất",
+    "Văn bản hành chính liên quan",
+    "Bản dịch văn bản",
+    "Chỉ thị",
+    "Văn bản hệ thống hóa",
+    "Chưa xác định",
+    "Công văn",
+    "Quy định",
+    "Sắc luật",
+    "Thông báo",
+    "Công ước",
+    "Văn bản khác",
+    "Văn bản liên quan",
+    "Thông tư liên bộ",
+    "Sắc lệnh"
+]
+
+# 1. Thông tin người sử dụng
 st.subheader("1. Thông tin người sử dụng")
 
 user_name = st.text_input(
@@ -32,14 +63,51 @@ user_name = st.text_input(
 
 st.divider()
 
-# Tiêu chí tìm kiếm
+# 2. Tiêu chí tìm kiếm
 st.subheader("2. Tiêu chí tra cứu")
 
 keyword = st.text_input(
     "Từ khóa tìm kiếm",
-    placeholder="Nhập từ khóa văn bản cần tra cứu..."
+    placeholder="Nhập nội dung hoặc cơ quan ban hành..."
 )
 
+col1, col2 = st.columns(2)
+
+with col1:
+    document_type = st.selectbox(
+        "Loại văn bản",
+        ["Tất cả loại văn bản"] + DOCUMENT_TYPES
+    )
+
+with col2:
+    status_filter = st.selectbox(
+        "Tình trạng hiệu lực",
+        [
+            "Đang có hiệu lực",
+            "Tất cả văn bản"
+        ]
+    )
+
+# Thời gian ban hành
+st.markdown("**Thời gian ban hành**")
+
+date_col1, date_col2 = st.columns(2)
+
+with date_col1:
+    from_date = st.date_input(
+        "Từ ngày",
+        value=None,
+        format="DD/MM/YYYY"
+    )
+
+with date_col2:
+    to_date = st.date_input(
+        "Đến ngày",
+        value=None,
+        format="DD/MM/YYYY"
+    )
+
+# Số lượng văn bản cấp Bộ và đường dẫn nguồn
 col1, col2 = st.columns(2)
 
 with col1:
@@ -60,7 +128,7 @@ with col2:
 
 st.divider()
 
-# Địa phương
+# 3. Địa phương
 st.subheader("3. Phân bổ số lượng văn bản địa phương")
 
 if "localities" not in st.session_state:
@@ -101,39 +169,119 @@ if st.button("＋ Thêm địa phương"):
 
 st.divider()
 
-# Thực hiện tra cứu
+# 4. Thực hiện tra cứu
 st.subheader("4. Thực hiện tra cứu")
 
 if st.button("🔎 BẮT ĐẦU TRA CỨU", type="primary"):
+
     if not user_name.strip():
         st.error("Vui lòng nhập tên người sử dụng.")
+
     elif not keyword.strip():
         st.error("Vui lòng nhập từ khóa tìm kiếm.")
+
+    elif from_date and to_date and from_date > to_date:
+        st.error("Ngày bắt đầu không được lớn hơn ngày kết thúc.")
+
     else:
+        # Chuẩn hóa danh sách địa phương
+        localities_clean = [
+            {
+                "province": item["province"].strip(),
+                "quantity": int(item["quantity"])
+            }
+            for item in st.session_state.localities
+            if item["province"].strip()
+        ]
+
         st.session_state.search_request = {
-            "user_name": user_name,
+            "user_name": user_name.strip(),
             "user_token": token,
-            "keyword": keyword,
-            "central_count": central_count,
-            "localities": st.session_state.localities
+            "keyword": keyword.strip(),
+
+            "document_type": (
+                None
+                if document_type == "Tất cả loại văn bản"
+                else document_type
+            ),
+
+            "status_filter": status_filter,
+
+            "from_date": (
+                from_date.isoformat()
+                if from_date else None
+            ),
+
+            "to_date": (
+                to_date.isoformat()
+                if to_date else None
+            ),
+
+            "central_count": int(central_count),
+            "localities": localities_clean
         }
 
         st.success("Đã ghi nhận tiêu chí tra cứu.")
-        st.json(st.session_state.search_request)
-
-        st.info(
-            "Phần kết nối dữ liệu và tự động lấy văn bản "
-            "sẽ được tích hợp ở bước tiếp theo."
-        )
 
 st.divider()
 
-# Danh sách văn bản
-st.subheader("5. Danh sách văn bản đã chọn")
+# 5. Hiển thị điều kiện đã chọn
+st.subheader("5. Điều kiện tra cứu đã ghi nhận")
+
+if "search_request" in st.session_state:
+
+    request = st.session_state.search_request
+
+    st.write("**Người sử dụng:**", request["user_name"])
+    st.write("**Từ khóa:**", request["keyword"])
+
+    st.write(
+        "**Loại văn bản:**",
+        request["document_type"] or "Tất cả loại văn bản"
+    )
+
+    st.write(
+        "**Tình trạng hiệu lực:**",
+        request["status_filter"]
+    )
+
+    st.write(
+        "**Thời gian ban hành:**",
+        f"{request['from_date'] or 'Không giới hạn'}"
+        f" đến {request['to_date'] or 'Không giới hạn'}"
+    )
+
+    st.write(
+        "**Số lượng văn bản cấp Bộ:**",
+        request["central_count"]
+    )
+
+    st.write("**Địa phương:**")
+
+    if request["localities"]:
+        st.dataframe(
+            request["localities"],
+            use_container_width=True,
+            hide_index=True
+        )
+    else:
+        st.write("Chưa khai báo địa phương.")
+
+    with st.expander("Xem dữ liệu kỹ thuật"):
+        st.json(request)
+
+else:
+    st.info("Chưa có điều kiện tra cứu được ghi nhận.")
+
+st.divider()
+
+# 6. Danh sách văn bản
+st.subheader("6. Danh sách văn bản đã chọn")
 
 st.info(
-    "Danh sách văn bản, chức năng đánh dấu và xuất Word "
-    "sẽ được bổ sung sau khi hoàn thiện kết nối nguồn dữ liệu."
+    "Danh sách văn bản, chức năng tự động lấy dữ liệu, "
+    "đánh dấu văn bản và xuất Word sẽ được tích hợp "
+    "ở bước kết nối nguồn dữ liệu."
 )
 
 st.caption("Phiên bản đang xây dựng.")
