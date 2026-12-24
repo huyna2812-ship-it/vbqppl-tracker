@@ -1,287 +1,238 @@
+import hashlib
+import re
+import secrets
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
+import pandas as pd
 import streamlit as st
-import streamlit.components.v1 as components
-import uuid
-import json
-from datetime import date
 
-st.set_page_config(
-    page_title="Tra cứu văn bản pháp luật",
-    page_icon="⚖️",
-    layout="wide"
-)
+from api import DOCUMENT_TYPES, SOURCE_URL, collect
+from word_export import export_word
 
-# Tạo mã sử dụng riêng cho mỗi trình duyệt
-token = st.query_params.get("uid")
+st.set_page_config(page_title="Tra cứu văn bản pháp luật", page_icon="⚖️", layout="wide")
+MAX_RECORDS = 1000
 
-if not token:
-    token = str(uuid.uuid4())
-    st.query_params["uid"] = token
+# Giữ tương thích với UID trong đường dẫn của phiên bản trước.
+# Đây là mã truy cập bí mật, không phải tên người dùng hay xác thực danh tính.
+uid = st.query_params.get("uid", "")
+if not re.fullmatch(r"[A-Za-z0-9_-]{32,128}", uid):
+    uid = secrets.token_urlsafe(32)
+    st.query_params["uid"] = uid
+owner = hashlib.sha256(uid.encode("utf-8")).hexdigest()
 
-st.title("⚖️ HỆ THỐNG TRA CỨU VĂN BẢN PHÁP LUẬT")
-st.caption("Tra cứu, quản lý danh mục và xuất văn bản kiểm tra")
+def config():
+    try:
+        return (str(st.secrets["SUPABASE_URL"]).rstrip("/"),
+                str(st.secrets["SUPABASE_SERVICE_ROLE_KEY"]))
+    except (KeyError, FileNotFoundError):
+        return None
+    except Exception as exc:
+        # Streamlit báo lỗi riêng khi chưa tạo file Secrets.
+        if exc.__class__.__name__ == "StreamlitSecretNotFoundError":
+            return None
+        raise
 
-st.divider()
+DB = config()
 
-# Danh mục 26 loại văn bản theo danh sách đã chốt
-DOCUMENT_TYPES = [
-    "Hiến pháp",
-    "Bộ luật",
-    "Luật",
-    "Pháp lệnh",
-    "Nghị định",
-    "Thông tư",
-    "Thông tư liên tịch",
-    "Quyết định",
-    "Lệnh",
-    "Nghị quyết",
-    "Nghị quyết liên tịch",
-    "Văn bản hợp nhất",
-    "Văn bản hành chính liên quan",
-    "Bản dịch văn bản",
-    "Chỉ thị",
-    "Văn bản hệ thống hóa",
-    "Chưa xác định",
-    "Công văn",
-    "Quy định",
-    "Sắc luật",
-    "Thông báo",
-    "Công ước",
-    "Văn bản khác",
-    "Văn bản liên quan",
-    "Thông tư liên bộ",
-    "Sắc lệnh"
-]
-
-# 1. Thông tin người sử dụng
-st.subheader("1. Thông tin người sử dụng")
-
-user_name = st.text_input(
-    "Tên người sử dụng",
-    placeholder="Nhập tên của bạn"
-)
-
-st.divider()
-
-# 2. Tiêu chí tìm kiếm
-st.subheader("2. Tiêu chí tra cứu")
-
-keyword = st.text_input(
-    "Từ khóa tìm kiếm",
-    placeholder="Nhập nội dung hoặc cơ quan ban hành..."
-)
-
-col1, col2 = st.columns(2)
-
-with col1:
-    document_type = st.selectbox(
-        "Loại văn bản",
-        ["Tất cả loại văn bản"] + DOCUMENT_TYPES
+def db_request(method, params, body=None):
+    import requests
+    url, key = DB
+    response = requests.request(
+        method, url + "/rest/v1/vbqppl_workspaces", params=params, json=body,
+        headers={"apikey": key, "Authorization": "Bearer " + key,
+                 "Accept": "application/json", "Content-Type": "application/json",
+                 "Prefer": "return=representation"},
+        timeout=15,
     )
+    response.raise_for_status()
+    return response.json()
 
-with col2:
-    status_filter = st.selectbox(
-        "Tình trạng hiệu lực",
-        [
-            "Đang có hiệu lực",
-            "Tất cả văn bản"
-        ]
-    )
+def load_workspace():
+    if not DB:
+        return {"name": "", "records": []}, None
+    rows = db_request("GET", {"owner_hash": "eq." + owner, "select": "state,revision"})
+    if not rows:
+        return {"name": "", "records": []}, None
+    return rows[0]["state"], rows[0]["revision"]
 
-# Thời gian ban hành
-st.markdown("**Thời gian ban hành**")
+def save_workspace(state):
+    """Không ghi đè khi cùng mã đang sử dụng ở hai tab."""
+    if DB:
+        rev = st.session_state.revision
+        if rev is None:
+            rows = db_request("POST", {}, {"owner_hash": owner, "state": state, "revision": 1})
+        else:
+            rows = db_request("PATCH", {"owner_hash": "eq." + owner, "revision": "eq." + str(rev)},
+                              {"state": state, "revision": rev + 1})
+        if not rows:
+            raise RuntimeError("Dữ liệu đã thay đổi ở tab khác. Hãy tải lại trang trước khi tiếp tục.")
+        st.session_state.revision = rows[0]["revision"]
+    st.session_state.workspace = state
 
-date_col1, date_col2 = st.columns(2)
+def try_save(name, rows):
+    try:
+        save_workspace({"name": name.strip(), "records": rows})
+        return True
+    except Exception:
+        st.error("Không lưu được dữ liệu. Kiểm tra Supabase hoặc tải lại trang nếu đang dùng nhiều tab.")
+        return False
 
-with date_col1:
-    from_date = st.date_input(
-        "Từ ngày",
-        value=None,
-        format="DD/MM/YYYY"
-    )
+st.title("Tra cứu văn bản pháp luật")
+st.caption("Cổng Pháp luật quốc gia · Lập danh mục văn bản kiểm tra")
+if st.session_state.get("owner") != owner:
+    try:
+        state, revision = load_workspace()
+    except Exception:
+        st.error("Không tải được dữ liệu Supabase. Kiểm tra Secrets và bảng cơ sở dữ liệu rồi tải lại trang.")
+        st.stop()
+    for key in ("person_name", "record_editor", "last_search", "flash"):
+        st.session_state.pop(key, None)
+    st.session_state.owner = owner
+    st.session_state.workspace = state
+    st.session_state.revision = revision
+    st.session_state.editor_version = 0
 
-with date_col2:
-    to_date = st.date_input(
-        "Đến ngày",
-        value=None,
-        format="DD/MM/YYYY"
-    )
+if st.session_state.pop("flash", False):
+    st.success("Đã lưu thay đổi danh sách.")
 
-# Số lượng văn bản cấp Bộ và đường dẫn nguồn
-col1, col2 = st.columns(2)
+if DB:
+    st.caption("Lưu tiến độ riêng trên Supabase. Hãy lưu dấu trang đường dẫn cá nhân đang mở và không chia sẻ đường dẫn có uid.")
+else:
+    st.warning("Chưa cấu hình Supabase: dữ liệu chỉ giữ trong phiên hiện tại, có thể mất khi tải lại hoặc tắt trang.")
 
-with col1:
-    central_count = st.number_input(
-        "Số lượng văn bản cấp Bộ cần lấy",
-        min_value=0,
-        value=10,
-        step=1
-    )
+user_name = st.text_input("Tên người sử dụng", value=st.session_state.workspace["name"],
+                          key="person_name", placeholder="Nhập tên của bạn")
 
-with col2:
-    st.markdown("**Nguồn tra cứu**")
-    st.write("Cổng thông tin pháp luật Việt Nam")
-    st.link_button(
-        "Mở trang tra cứu văn bản",
-        "https://phapluat.gov.vn/danh-sach-van-ban-qppl"
-    )
+st.subheader("Điều kiện tra cứu")
+with st.form("search_form"):
+    keyword = st.text_input("Từ khóa", placeholder="Nội dung, cơ quan ban hành hoặc địa phương")
+    left, right = st.columns(2)
+    with left:
+        types = st.multiselect("Loại văn bản", DOCUMENT_TYPES,
+                               placeholder="Không chọn = tất cả")
+    with right:
+        status = st.selectbox("Tình trạng hiệu lực", ["Đang có hiệu lực", "Tất cả văn bản"])
+    left, right = st.columns(2)
+    with left:
+        from_date = st.date_input("Ban hành từ ngày", value=None, format="DD/MM/YYYY")
+    with right:
+        to_date = st.date_input("Ban hành đến ngày", value=None, format="DD/MM/YYYY")
+    left, right = st.columns(2)
+    with left:
+        quantity = st.number_input("Số lượng văn bản mới cần lấy", min_value=1,
+                                   max_value=200, value=10, step=1)
+    with right:
+        group = st.radio("Đưa kết quả vào mục Word", ["Bộ / Trung ương", "Địa phương"],
+                         horizontal=True,
+                         help="Chỉ phân nhóm trong Word; không lọc cơ quan hay địa phương trên API.")
+    submitted = st.form_submit_button("Bắt đầu tra cứu", type="primary")
 
-st.divider()
+st.link_button("Mở nguồn tra cứu chính thức", SOURCE_URL)
+st.caption("Loại văn bản được nhận diện từ tên hoặc trường loại nếu API có trả về; không phải bộ lọc UUID chính thức. Từ khóa do API xử lý.")
 
-# 3. Địa phương
-st.subheader("3. Phân bổ số lượng văn bản địa phương")
-
-if "localities" not in st.session_state:
-    st.session_state.localities = [
-        {"province": "", "quantity": 5}
-    ]
-
-for i, item in enumerate(st.session_state.localities):
-    c1, c2, c3 = st.columns([5, 2, 1])
-
-    with c1:
-        item["province"] = st.text_input(
-            f"Tỉnh/thành phố {i+1}",
-            value=item["province"],
-            key=f"province_{i}"
-        )
-
-    with c2:
-        item["quantity"] = st.number_input(
-            f"Số lượng {i+1}",
-            min_value=0,
-            value=int(item["quantity"]),
-            key=f"quantity_{i}"
-        )
-
-    with c3:
-        st.write("")
-        st.write("")
-        if st.button("Xóa", key=f"delete_{i}"):
-            st.session_state.localities.pop(i)
-            st.rerun()
-
-if st.button("＋ Thêm địa phương"):
-    st.session_state.localities.append(
-        {"province": "", "quantity": 5}
-    )
-    st.rerun()
-
-st.divider()
-
-# 4. Thực hiện tra cứu
-st.subheader("4. Thực hiện tra cứu")
-
-if st.button("🔎 BẮT ĐẦU TRA CỨU", type="primary"):
-
+if submitted:
+    records = st.session_state.workspace["records"]
     if not user_name.strip():
         st.error("Vui lòng nhập tên người sử dụng.")
-
     elif not keyword.strip():
         st.error("Vui lòng nhập từ khóa tìm kiếm.")
-
     elif from_date and to_date and from_date > to_date:
         st.error("Ngày bắt đầu không được lớn hơn ngày kết thúc.")
-
+    elif len(records) + quantity > MAX_RECORDS:
+        st.error(f"Danh sách giới hạn {MAX_RECORDS} văn bản. Hãy xóa bớt hoặc giảm số lượng.")
     else:
-        # Chuẩn hóa danh sách địa phương
-        localities_clean = [
-            {
-                "province": item["province"].strip(),
-                "quantity": int(item["quantity"])
-            }
-            for item in st.session_state.localities
-            if item["province"].strip()
-        ]
-
-        st.session_state.search_request = {
-            "user_name": user_name.strip(),
-            "user_token": token,
-            "keyword": keyword.strip(),
-
-            "document_type": (
-                None
-                if document_type == "Tất cả loại văn bản"
-                else document_type
-            ),
-
-            "status_filter": status_filter,
-
-            "from_date": (
-                from_date.isoformat()
-                if from_date else None
-            ),
-
-            "to_date": (
-                to_date.isoformat()
-                if to_date else None
-            ),
-
-            "central_count": int(central_count),
-            "localities": localities_clean
-        }
-
-        st.success("Đã ghi nhận tiêu chí tra cứu.")
-
-st.divider()
-
-# 5. Hiển thị điều kiện đã chọn
-st.subheader("5. Điều kiện tra cứu đã ghi nhận")
-
-if "search_request" in st.session_state:
-
-    request = st.session_state.search_request
-
-    st.write("**Người sử dụng:**", request["user_name"])
-    st.write("**Từ khóa:**", request["keyword"])
-
-    st.write(
-        "**Loại văn bản:**",
-        request["document_type"] or "Tất cả loại văn bản"
-    )
-
-    st.write(
-        "**Tình trạng hiệu lực:**",
-        request["status_filter"]
-    )
-
-    st.write(
-        "**Thời gian ban hành:**",
-        f"{request['from_date'] or 'Không giới hạn'}"
-        f" đến {request['to_date'] or 'Không giới hạn'}"
-    )
-
-    st.write(
-        "**Số lượng văn bản cấp Bộ:**",
-        request["central_count"]
-    )
-
-    st.write("**Địa phương:**")
-
-    if request["localities"]:
-        st.dataframe(
-            request["localities"],
-            use_container_width=True,
-            hide_index=True
+        tick = st.progress(0, text="Đang kết nối Cổng Pháp luật...")
+        def update(n, pages):
+            tick.progress(min(n / int(quantity), 1.0),
+                          text=f"Đã tìm {n}/{quantity} văn bản mới · {pages} trang")
+        new_docs, stats = collect(
+            keyword.strip(), int(quantity), group, types, status == "Đang có hiệu lực",
+            from_date, to_date, existing_ids=[r["id"] for r in records], progress=update,
         )
-    else:
-        st.write("Chưa khai báo địa phương.")
+        tick.empty()
+        if try_save(user_name, records + new_docs):
+            st.session_state.editor_version += 1
+            st.session_state.last_search = (len(new_docs), int(quantity), stats)
+        else:
+            st.warning("Kết quả mới chưa được thêm vào danh sách vì chưa lưu thành công.")
 
-    with st.expander("Xem dữ liệu kỹ thuật"):
-        st.json(request)
-
-else:
-    st.info("Chưa có điều kiện tra cứu được ghi nhận.")
+if "last_search" in st.session_state:
+    n, target, stats = st.session_state.last_search
+    msg = f"Đã lấy {n}/{target} văn bản mới. {stats['reason']} Đã đọc {stats['pages']} trang."
+    (st.success if n == target else st.warning)(msg)
+    if stats["duplicates"]:
+        st.caption(f"Bỏ qua {stats['duplicates']} lượt kết quả trùng mã docGUId.")
+    if stats["unknown_types"]:
+        st.caption(f"Bỏ qua {stats['unknown_types']} văn bản không nhận diện được loại.")
+    if stats["error"]:
+        st.error("API không phản hồi đúng hoặc bị từ chối. Kiểm tra kết nối máy chủ; không có dữ liệu giả.")
+        st.code(stats["error"], language=None)
 
 st.divider()
+st.subheader("Danh sách văn bản đã lấy")
 
-# 6. Danh sách văn bản
-st.subheader("6. Danh sách văn bản đã chọn")
+records = st.session_state.workspace["records"]
+if not records:
+    st.info("Chưa có văn bản. Nhập từ khóa và bắt đầu tra cứu.")
+    st.stop()
 
-st.info(
-    "Danh sách văn bản, chức năng tự động lấy dữ liệu, "
-    "đánh dấu văn bản và xuất Word sẽ được tích hợp "
-    "ở bước kết nối nguồn dữ liệu."
+st.metric("Tổng số văn bản đã lấy", len(records))
+st.caption("Văn bản mới tự được tích chọn để xuất. Có thể sửa nhóm, cơ quan ban hành hoặc trích yếu nếu cần; bấm Lưu thay đổi trước khi tìm tiếp. Cơ quan ban hành không có trong phản hồi API mẫu nên để trống.")
+columns = ["selected", "group", "agency", "number", "issue_date", "type", "status", "summary", "id"]
+frame = pd.DataFrame(records, columns=columns)
+edited = st.data_editor(
+    frame, key=f"record_editor_{owner[:16]}_{st.session_state.editor_version}",
+    hide_index=True, use_container_width=True, num_rows="fixed",
+    disabled=["id", "number", "issue_date", "type", "status"],
+    column_config={
+        "id": None,
+        "selected": st.column_config.CheckboxColumn("Xuất Word"),
+        "group": st.column_config.SelectboxColumn("Nhóm", options=["Bộ / Trung ương", "Địa phương"], required=True),
+        "agency": st.column_config.TextColumn("Cơ quan ban hành"),
+        "number": st.column_config.TextColumn("Số văn bản"),
+        "issue_date": st.column_config.TextColumn("Ngày ban hành"),
+        "type": st.column_config.TextColumn("Loại (nhận diện)"),
+        "status": st.column_config.TextColumn("Hiệu lực (nguồn)"),
+        "summary": st.column_config.TextColumn("Trích yếu / tên văn bản", width="large"),
+    },
 )
+updated = edited.fillna("").to_dict("records")
+selected = [r for r in updated if r["selected"] is True or r["selected"] == True]
+st.write(f"Đang chọn {len(selected)} văn bản để xuất Word.")
 
-st.caption("Phiên bản đang xây dựng.")
+a, b = st.columns(2)
+with a:
+    if st.button("Lưu thay đổi danh sách"):
+        if try_save(user_name, updated):
+            st.session_state.editor_version += 1
+            st.session_state.flash = True
+            st.rerun()
+with b:
+    with st.popover("Xóa văn bản bỏ chọn"):
+        st.write("Các văn bản không tích chọn sẽ bị xóa khỏi danh sách và có thể được lấy lại ở lần tìm kiếm sau.")
+        if st.button("Xác nhận xóa", disabled=len(selected) == len(updated)):
+            if try_save(user_name, selected):
+                st.session_state.editor_version += 1
+                st.session_state.flash = True
+                st.rerun()
+
+st.subheader("Xuất danh mục Word")
+today = datetime.now(ZoneInfo("Asia/Ho_Chi_Minh")).date()
+a, b = st.columns(2)
+with a:
+    month = st.number_input("Tháng kiểm tra", 1, 12, today.month)
+with b:
+    year = st.number_input("Năm kiểm tra", 1900, 2100, today.year)
+
+if selected:
+    try:
+        word = export_word(selected, int(month), int(year))
+        st.download_button("Tải danh mục Word", data=word,
+                           file_name=f"Danh_muc_van_ban_{int(month):02d}_{int(year)}.docx",
+                           mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                           type="primary")
+    except Exception:
+        st.error("Không tạo được Word. Kiểm tra file template.docx đã được tải cùng mã nguồn.")
+else:
+    st.info("Tích chọn ít nhất một văn bản để xuất Word.")
