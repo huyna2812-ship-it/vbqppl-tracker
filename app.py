@@ -9,6 +9,7 @@ import streamlit as st
 
 from api import DOCUMENT_TYPES, SOURCE_URL, collect
 from word_export import export_word
+from import_results import parse_results, imported_page_loader
 
 st.set_page_config(page_title="Tra cứu văn bản pháp luật", page_icon="⚖️", layout="wide")
 MAX_RECORDS = 1000
@@ -105,8 +106,17 @@ user_name = st.text_input("Tên người sử dụng", value=st.session_state.wo
                           key="person_name", placeholder="Nhập tên của bạn")
 
 st.subheader("Điều kiện tra cứu")
+mode = st.radio("Nguồn kết quả", ["Nhập kết quả từ Cổng Pháp luật", "Tra cứu API trực tiếp"],
+                horizontal=True, help="Dùng nhập kết quả nếu nguồn từ chối kết nối API từ máy chủ.")
+manual = mode == "Nhập kết quả từ Cổng Pháp luật"
+if manual:
+    st.info("Tìm trên Cổng Pháp luật bằng bộ lọc của trang. Sau đó dán nội dung Response JSON đã nhận được hoặc tải các tệp JSON kết quả lên đây. Không dán Cookie, Authorization hoặc request headers.")
+    st.link_button("Mở Cổng Pháp luật", SOURCE_URL)
+    pasted = st.text_area("Dán Response JSON (một trang kết quả)", height=130)
+    uploaded = st.file_uploader("Hoặc tải tệp JSON (có thể nhiều trang, đúng thứ tự)", type=["json"], accept_multiple_files=True)
 with st.form("search_form"):
-    keyword = st.text_input("Từ khóa", placeholder="Nội dung, cơ quan ban hành hoặc địa phương")
+    keyword = st.text_input("Từ khóa", placeholder="Nội dung, cơ quan ban hành hoặc địa phương",
+                            help="Ở chế độ nhập JSON, hãy tìm từ khóa trên Cổng Pháp luật trước; ô này chỉ để ghi nhận.")
     left, right = st.columns(2)
     with left:
         types = st.multiselect("Loại văn bản", DOCUMENT_TYPES,
@@ -126,36 +136,47 @@ with st.form("search_form"):
         group = st.radio("Đưa kết quả vào mục Word", ["Bộ / Trung ương", "Địa phương"],
                          horizontal=True,
                          help="Chỉ phân nhóm trong Word; không lọc cơ quan hay địa phương trên API.")
-    submitted = st.form_submit_button("Bắt đầu tra cứu", type="primary")
+    submitted = st.form_submit_button("Nhập kết quả" if manual else "Bắt đầu tra cứu", type="primary")
 
 st.link_button("Mở nguồn tra cứu chính thức", SOURCE_URL)
-st.caption("Loại văn bản được nhận diện từ tên hoặc trường loại nếu API có trả về; không phải bộ lọc UUID chính thức. Từ khóa do API xử lý.")
+st.caption("Loại văn bản được nhận diện từ tên hoặc trường loại nếu có. Với JSON, từ khóa do người dùng tìm trên nguồn, app không xác minh lại nội dung tìm kiếm.")
 
 if submitted:
     records = st.session_state.workspace["records"]
     if not user_name.strip():
         st.error("Vui lòng nhập tên người sử dụng.")
-    elif not keyword.strip():
+    elif not keyword.strip() and not manual:
         st.error("Vui lòng nhập từ khóa tìm kiếm.")
     elif from_date and to_date and from_date > to_date:
         st.error("Ngày bắt đầu không được lớn hơn ngày kết thúc.")
     elif len(records) + quantity > MAX_RECORDS:
         st.error(f"Danh sách giới hạn {MAX_RECORDS} văn bản. Hãy xóa bớt hoặc giảm số lượng.")
     else:
-        tick = st.progress(0, text="Đang kết nối Cổng Pháp luật...")
-        def update(n, pages):
-            tick.progress(min(n / int(quantity), 1.0),
-                          text=f"Đã tìm {n}/{quantity} văn bản mới · {pages} trang")
-        new_docs, stats = collect(
-            keyword.strip(), int(quantity), group, types, status == "Đang có hiệu lực",
-            from_date, to_date, existing_ids=[r["id"] for r in records], progress=update,
-        )
-        tick.empty()
-        if try_save(user_name, records + new_docs):
-            st.session_state.editor_version += 1
-            st.session_state.last_search = (len(new_docs), int(quantity), stats)
-        else:
-            st.warning("Kết quả mới chưa được thêm vào danh sách vì chưa lưu thành công.")
+        page_loader = None
+        if manual:
+            try:
+                if pasted.strip() and uploaded:
+                    raise ValueError("Chỉ chọn một cách nhập: dán JSON hoặc tải tệp.")
+                docs = parse_results([pasted] if pasted.strip() else [f.getvalue() for f in uploaded])
+                page_loader = imported_page_loader(docs)
+            except (ValueError, UnicodeError) as exc:
+                st.error(f"Không đọc được dữ liệu JSON: {exc}")
+        if not manual or page_loader is not None:
+            tick = st.progress(0, text="Đang đọc kết quả..." if manual else "Đang kết nối Cổng Pháp luật...")
+            def update(n, pages):
+                tick.progress(min(n / int(quantity), 1.0),
+                              text=f"Đã tìm {n}/{quantity} văn bản mới · {pages} trang")
+            new_docs, stats = collect(
+                keyword.strip(), int(quantity), group, types, status == "Đang có hiệu lực",
+                from_date, to_date, existing_ids=[r["id"] for r in records], progress=update,
+                page_loader=page_loader, max_pages=1000 if manual else 100,
+            )
+            tick.empty()
+            if try_save(user_name, records + new_docs):
+                st.session_state.editor_version += 1
+                st.session_state.last_search = (len(new_docs), int(quantity), stats)
+            else:
+                st.warning("Kết quả mới chưa được thêm vào danh sách vì chưa lưu thành công.")
 
 if "last_search" in st.session_state:
     n, target, stats = st.session_state.last_search
@@ -166,7 +187,10 @@ if "last_search" in st.session_state:
     if stats["unknown_types"]:
         st.caption(f"Bỏ qua {stats['unknown_types']} văn bản không nhận diện được loại.")
     if stats["error"]:
-        st.error("API không phản hồi đúng hoặc bị từ chối. Kiểm tra kết nối máy chủ; không có dữ liệu giả.")
+        if "403" in stats["error"]:
+            st.error("Cổng Pháp luật từ chối truy cập API (403). Chuyển sang Nhập kết quả từ Cổng Pháp luật, hoặc liên hệ đơn vị quản lý nguồn để được cấp quyền API chính thức.")
+        else:
+            st.error("API không phản hồi đúng hoặc bị từ chối. Kiểm tra kết nối máy chủ; không có dữ liệu giả.")
         st.code(stats["error"], language=None)
 
 st.divider()
