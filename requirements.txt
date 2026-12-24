@@ -1,0 +1,7 @@
+streamlit
+supabase
+python-docx
+pandas
+requests
+beautifulsoup4
+extra-streamlit-components
